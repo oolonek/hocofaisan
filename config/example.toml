@@ -1,0 +1,20 @@
+# The operator supplies a positive-mode spectral MGF. Negative-mode matching is unsupported.
+library_polarity = "positive"
+
+[parse]
+query_identifier = "FEATURE_ID"
+library_identifier = "INCHIKEY"
+min_peaks = 5
+max_peaks = 1000
+missing_precursor_mz = "reject"
+
+[search]
+metric = "HungarianCosine"
+precursor_mz_tolerance = 0.02
+fragment_mz_tolerance = 0.02
+mz_power = 2.0
+intensity_power = 1.5
+top_n_peaks = 150
+min_matched_peaks = 6
+min_similarity_threshold = 0.2
+top_n = 20
