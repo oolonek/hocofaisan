@@ -9,7 +9,7 @@ max_peaks = 1000
 missing_precursor_mz = "reject"
 
 [search]
-metric = "HungarianCosine"
+metric = "ModifiedLinearCosine"
 precursor_mz_tolerance = 0.02
 fragment_mz_tolerance = 0.02
 mz_power = 2.0

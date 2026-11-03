@@ -158,7 +158,7 @@ struct FileRow {
     filename: String,
     column_name: String,
     sample_type: Option<String>,
-    ionization_mode_type: Option<String>,
+    ionization_mode_present: bool,
     ionization_mode: Option<String>,
     taxon_name: Option<String>,
     taxon_qid: Option<String>,
@@ -196,7 +196,7 @@ fn path_text(path: &Path) -> Result<&str> { path.to_str().context("non-UTF-8 pat
 fn rows(db: &Connection) -> Result<Vec<FileRow>> {
     let mut query = db.prepare("SELECT f.dataset_id, f.filename, f.column_name,
         json_extract(s.attributes_json,'$.sample_type'),
-        json_type(s.attributes_json,'$.ionization_mode'),
+        json_type(s.attributes_json,'$.ionization_mode') IS NOT NULL,
         CAST(json_extract(s.attributes_json,'$.ionization_mode') AS TEXT),
         t.name, r.qid, r.error, p.ms2_path, p.ms2_sha256
         FROM spectrum_files f
@@ -208,7 +208,7 @@ fn rows(db: &Connection) -> Result<Vec<FileRow>> {
         ORDER BY f.dataset_id, f.filename")?;
     let mapped = query.query_map([], |r| Ok(FileRow {
         dataset_id: r.get(0)?, filename: r.get(1)?, column_name: r.get(2)?,
-        sample_type: r.get(3)?, ionization_mode_type: r.get(4)?, ionization_mode: r.get(5)?,
+        sample_type: r.get(3)?, ionization_mode_present: r.get(4)?, ionization_mode: r.get(5)?,
         taxon_name: r.get(6)?, taxon_qid: r.get(7)?,
         taxon_error: r.get(8)?, ms2_path: r.get(9)?, ms2_sha256: r.get(10)?,
     }))?;
@@ -311,6 +311,42 @@ fn record(db: &mut Connection, file: &FileRow, library: &Reference, lotus: &Refe
     Ok((status.to_owned(), query_count, hit_count))
 }
 
+fn search_file(file: &FileRow, input: &Path, label: &str, settings: &Settings,
+    library: &Reference, lotus: &Reference) -> (Option<String>, Result<spectral_matcher::SearchArtifact>) {
+    let mut taxon_query = None;
+    let outcome = (|| -> Result<spectral_matcher::SearchArtifact> {
+        inspect_query(input)?;
+        let name = file.taxon_name.as_deref().context("sample has no linked taxon")?;
+        let qid = file.taxon_qid.as_deref().context("sample taxon has no successful cunaguaro resolution")?;
+        taxon_query = Some(name.to_owned());
+        let request = SearchRequest {
+            query_source_label: label.to_owned(), query_mgf_text: None,
+            query_mgf_path: Some(path_text(input)?.to_owned()),
+            library_source_label: path_text(&library.path)?.to_owned(), library_mgf_text: None,
+            library_mgf_path: Some(path_text(&library.path)?.to_owned()),
+            parse: settings.parse(), search: settings.search(),
+            taxonomy: Some(SearchTaxonomyRequest {
+                query_text: name.to_owned(), lotus_source_label: path_text(&lotus.path)?.to_owned(),
+                lotus_csv_text: None, lotus_csv_path: Some(path_text(&lotus.path)?.to_owned()),
+            }), query_key: None,
+        };
+        let artifact = match run_search_request(request.clone()) {
+            Ok(artifact) => artifact,
+            Err(error) if error.contains("Biosource not found in LOTUS") => {
+                taxon_query = Some(qid.to_owned());
+                let mut fallback = request;
+                fallback.taxonomy.as_mut().context("taxonomy missing")?.query_text = qid.to_owned();
+                run_search_request(fallback).map_err(|err| anyhow::anyhow!("resolved taxon {name} ({qid}) not found in LOTUS CSV: {err}"))?
+            }
+            Err(error) => bail!("{error}"),
+        };
+        ensure!(artifact.query_stats.accepted > 0, "matcher accepted no query MS2 spectra: {:?}", artifact.query_stats);
+        ensure!(artifact.library_stats.accepted > 0, "matcher accepted no positive-mode library spectra: {:?}", artifact.library_stats);
+        Ok(artifact)
+    })();
+    (taxon_query, outcome)
+}
+
 fn annotate(db_path: &Path, library_path: &Path, lotus_path: &Path, config_path: &Path, verbose: bool) -> Result<()> {
     ensure!(db_path.is_file(), "peregrino database does not exist: {}", db_path.display());
     let db_path = db_path.canonicalize()?;
@@ -355,12 +391,12 @@ fn annotate(db_path: &Path, library_path: &Path, lotus_path: &Path, config_path:
         let sample_type = file.sample_type.as_deref().unwrap_or("").to_ascii_lowercase();
         if sample_type.contains("qc") || sample_type.contains("blank") || sample_type.contains("quality control") {
             skipped += 1;
-            if verbose { eprintln!("[{}/{}] {label}: skip sample_type={sample_type}", index+1,files.len()); }
+            if verbose { eprintln!("[{}/{}] {label}: skip sample_type={sample_type}", index+1, files.len()); }
             progress.inc(1);
             continue;
         }
         let mode = file.ionization_mode.as_deref().map(str::trim);
-        let explicit = file.ionization_mode_type.is_some();
+        let explicit = file.ionization_mode_present;
         let negative = if explicit {
             mode.is_some_and(|value| value.eq_ignore_ascii_case("negative"))
         } else {
@@ -369,17 +405,16 @@ fn annotate(db_path: &Path, library_path: &Path, lotus_path: &Path, config_path:
         };
         if negative {
             skipped += 1;
-            if verbose { eprintln!("[{}/{}] {label}: skip negative polarity (unsupported)", index+1,files.len()); }
+            if verbose { eprintln!("[{}/{}] {label}: skip negative polarity (unsupported)", index+1, files.len()); }
             progress.inc(1);
             continue;
         }
+
         let mut actual_path = None;
         let mut actual_hash = None;
-        let mut taxon_query = None;
         let prepared = (|| -> Result<()> {
             if explicit {
-                ensure!(file.ionization_mode_type.as_deref() == Some("text")
-                    && mode.is_some_and(|value| value.eq_ignore_ascii_case("positive")),
+                ensure!(mode.is_some_and(|value| value.eq_ignore_ascii_case("positive")),
                     "unsupported ionization_mode in metadata: {}",
                     file.ionization_mode.as_deref().unwrap_or("null"));
             }
@@ -412,46 +447,21 @@ fn annotate(db_path: &Path, library_path: &Path, lotus_path: &Path, config_path:
                 reused += 1;
                 if status == "hits" { hits += 1; } else { no_hits += 1; }
                 total_hits += count as usize;
-                eprintln!("[{}/{}] {label}: reused {status} queries={queries} hits={count}",index+1,files.len());
+                eprintln!("[{}/{}] {label}: reused {status} queries={queries} hits={count}", index+1, files.len());
                 progress.inc(1);
                 continue;
             }
         }
-        eprintln!("[{}/{}] {label}: searching",index+1,files.len());
-        let outcome = (|| -> Result<spectral_matcher::SearchArtifact> {
-            prepared?;
-            let input = actual_path.as_deref().context("missing prepared MS2 path")?;
-            inspect_query(input)?;
-            let name = file.taxon_name.as_deref().context("sample has no linked taxon")?;
-            let qid = file.taxon_qid.as_deref().context("sample taxon has no successful cunaguaro resolution")?;
-            taxon_query = Some(name.to_owned());
-            let request = SearchRequest {
-                query_source_label: label.clone(), query_mgf_text: None,
-                query_mgf_path: Some(path_text(input)?.to_owned()),
-                library_source_label: path_text(&library.path)?.to_owned(), library_mgf_text: None,
-                library_mgf_path: Some(path_text(&library.path)?.to_owned()),
-                parse: settings.parse(), search: settings.search(),
-                taxonomy: Some(SearchTaxonomyRequest {
-                    query_text: name.to_owned(), lotus_source_label: path_text(&lotus.path)?.to_owned(),
-                    lotus_csv_text: None, lotus_csv_path: Some(path_text(&lotus.path)?.to_owned()),
-                }), query_key: None,
-            };
-            let artifact = match run_search_request(request.clone()) {
-                Ok(artifact) => artifact,
-                Err(error) if error.contains("Biosource not found in LOTUS") => {
-                    taxon_query = Some(qid.to_owned());
-                    let mut fallback = request;
-                    fallback.taxonomy.as_mut().context("taxonomy missing")?.query_text = qid.to_owned();
-                    run_search_request(fallback).map_err(|err| anyhow::anyhow!("resolved taxon {name} ({qid}) not found in LOTUS CSV: {err}"))?
-                }
-                Err(error) => bail!("{error}"),
-            };
-            ensure!(artifact.query_stats.accepted > 0, "matcher accepted no query MS2 spectra: {:?}", artifact.query_stats);
-            ensure!(artifact.library_stats.accepted > 0, "matcher accepted no positive-mode library spectra: {:?}", artifact.library_stats);
-            Ok(artifact)
-        })();
+
         if file.ms2_path.is_some() { viable += 1; }
-        let (status, queries, count) = record(&mut db, file, &library, &lotus, &config, actual_path.as_deref(), actual_hash.as_deref(), taxon_query.as_deref(), outcome)?;
+        eprintln!("[{}/{}] {label}: searching", index+1, files.len());
+        let (taxon_query, outcome) = match prepared {
+            Ok(()) => search_file(file, actual_path.as_deref().context("missing prepared MS2 path")?,
+                &label, &settings, &library, &lotus),
+            Err(error) => (None, Err(error)),
+        };
+        let (status, queries, count) = record(&mut db, file, &library, &lotus, &config,
+            actual_path.as_deref(), actual_hash.as_deref(), taxon_query.as_deref(), outcome)?;
         total_hits += count;
         match status.as_str() {
             "hits" => hits += 1,
@@ -460,9 +470,9 @@ fn annotate(db_path: &Path, library_path: &Path, lotus_path: &Path, config_path:
         }
         if status == "error" {
             let message: String = db.query_row("SELECT error FROM annotation_runs WHERE id=last_insert_rowid()", [], |r| r.get(0))?;
-            eprintln!("[{}/{}] {label}: ERROR {message}",index+1,files.len());
+            eprintln!("[{}/{}] {label}: ERROR {message}", index+1, files.len());
         } else {
-            eprintln!("[{}/{}] {label}: {status} queries={queries} hits={count}",index+1,files.len());
+            eprintln!("[{}/{}] {label}: {status} queries={queries} hits={count}", index+1, files.len());
         }
         progress.inc(1);
     }

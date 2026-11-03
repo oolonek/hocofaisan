@@ -33,7 +33,7 @@ impl Fixture {
             INSERT INTO sample_rows VALUES(1,3,'negative',1,'{"sample_type":"sample"}');
             INSERT INTO spectrum_files VALUES(1,'raw.mzML',1,'positive_filename','raw.mzML');
             INSERT INTO spectrum_files VALUES(1,'blank.mzML',2,'positive_filename','blank.mzML');
-            INSERT INTO spectrum_files VALUES(1,'negative.mzML',3,'sample_filename_neg','negative.mzML');"#).unwrap();
+            INSERT INTO spectrum_files VALUES(1,'negative.mzML',3,'negative_filename','negative.mzML');"#).unwrap();
         fs::write(dir.path().join("library.mgf"), LIBRARY).unwrap();
         fs::write(dir.path().join("lotus.csv"), LOTUS).unwrap();
         fs::write(dir.path().join("config.toml"), CONFIG).unwrap();
@@ -80,6 +80,22 @@ fn taxonomy_reranks_all_hits_and_archives_stale_runs() {
     assert_eq!(stale, 1);
     assert!(f.run().status.success());
     assert_eq!(db.query_row("SELECT COUNT(*) FROM annotation_runs WHERE filename='raw.mzML'", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+}
+
+#[test]
+fn resolved_qid_finds_taxonomy_when_sample_name_is_absent_from_lotus() {
+    let f = Fixture::new();
+    f.register("raw.mzML", QUERY);
+    let db = f.connection();
+    db.execute("UPDATE taxa SET name='Unlisted synonym'", []).unwrap();
+    let output = f.run();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let (status, taxonomy_query): (String, String) = db.query_row(
+        "SELECT status,taxonomy_query FROM annotation_runs WHERE filename='raw.mzML'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!((status.as_str(), taxonomy_query.as_str()), ("hits", "Q1"));
 }
 
 #[test]
@@ -143,6 +159,11 @@ fn unknown_explicit_mode_is_a_file_error_not_a_positive_search() {
     assert_eq!(status, "error");
     assert!(error.contains("both"));
     assert_eq!(db.query_row("SELECT count(*) FROM annotation_hits", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    db.execute("UPDATE sample_rows SET attributes_json='{\"ionization_mode\":null}' WHERE row_number=1", []).unwrap();
+    let output = f.run();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unsupported ionization_mode"));
+    assert_eq!(db.query_row("SELECT count(*) FROM annotation_runs WHERE filename='raw.mzML' AND status='error'", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
 }
 
 #[test]
@@ -242,3 +263,36 @@ fn unchanged_successful_file_is_not_searched_again_on_resume() {
     assert_eq!(count, 1);
     assert!(String::from_utf8_lossy(&resumed.stdout).contains("reused=1"));
 }
+
+#[test]
+fn files_commit_independently_and_failed_files_retry_on_resume() {
+    let f = Fixture::new();
+    let db = f.connection();
+    db.execute("INSERT INTO sample_rows VALUES(1,4,'second',1,'{\"sample_type\":\"sample\"}')", []).unwrap();
+    db.execute("INSERT INTO spectrum_files VALUES(1,'second.mzML',4,'positive_filename','second.mzML')", []).unwrap();
+    db.execute("INSERT INTO sample_rows VALUES(1,5,'third',1,'{\"sample_type\":\"sample\"}')", []).unwrap();
+    db.execute("INSERT INTO spectrum_files VALUES(1,'third.mzML',5,'positive_filename','third.mzML')", []).unwrap();
+    f.register("raw.mzML", QUERY);
+    f.register("second.mzML", "not an MGF");
+    f.register("third.mzML", &QUERY.replace("PEPMASS=100", "PEPMASS=900"));
+
+    let first = f.run();
+    assert!(!first.status.success());
+    assert!(String::from_utf8_lossy(&first.stdout).contains("hit_files=1 no_hit_files=1 total_hits=2 errors=1"));
+    let runs: Vec<(String, String, Option<String>)> = db.prepare("SELECT filename,status,error FROM annotation_runs ORDER BY id").unwrap()
+        .query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap().map(Result::unwrap).collect();
+    assert_eq!(runs.len(), 3);
+    assert_eq!((&runs[0].0[..], &runs[0].1[..]), ("raw.mzML", "hits"));
+    assert_eq!((&runs[1].0[..], &runs[1].1[..]), ("second.mzML", "error"));
+    assert!(runs[1].2.as_ref().unwrap().contains("MGF has no complete MS2 spectra"));
+    assert_eq!((&runs[2].0[..], &runs[2].1[..]), ("third.mzML", "no_hits"));
+
+    f.register("second.mzML", QUERY);
+    let resumed = f.run();
+    assert!(resumed.status.success(), "{}", String::from_utf8_lossy(&resumed.stderr));
+    assert!(String::from_utf8_lossy(&resumed.stdout).contains("reused=2 hit_files=2 no_hit_files=1 total_hits=4 errors=0"));
+    assert_eq!(db.query_row("SELECT count(*) FROM annotation_runs", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
+    assert_eq!(db.query_row("SELECT count(*) FROM annotation_hits", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
+    assert_eq!(db.query_row("SELECT status FROM annotation_current_runs WHERE filename='second.mzML'", [], |r| r.get::<_, String>(0)).unwrap(), "hits");
+}
+
