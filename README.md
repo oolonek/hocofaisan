@@ -21,4 +21,6 @@ After the overview, follow the [reference preparation and annotation guide](TECH
 
 The [technical guide](TECHNICAL.md) explains reference requirements, positive-only rules, scores, partial outcomes, retries, and how to inspect annotation history.
 
+Hocofaisan is available under either the [MIT license](LICENSE-MIT) or the [Apache 2.0 license](LICENSE-APACHE).
+
 *Naming note: For new species names, we take inspiration from [colonizer](https://crates.io/crates/colonizer)'s `inspire` mode, which suggests names from the Catalogue of Life, rather than inventing each crate name ourselves.*
