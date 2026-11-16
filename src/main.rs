@@ -10,6 +10,9 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use spectral_matcher::{ComputeParams, LibrarySearchParams, MissingPrecursorMz, ParseConfig, SearchRequest, SearchTaxonomyRequest, SimilarityMetric, run_search_request};
 
+// Bump when the persisted search artifact changes so earlier hits remain historical.
+const MATCHER_ARTIFACT_VERSION: &str = "spectral-matcher/0.1.0+lotus-evidence/1";
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS annotation_runs (
     id INTEGER PRIMARY KEY,
@@ -62,6 +65,10 @@ CREATE TABLE IF NOT EXISTS annotation_hits (
     matched_organism_wikidata TEXT,
     matched_shared_rank TEXT,
     matched_short_inchikey TEXT,
+    matched_lotus_inchikey TEXT,
+    matched_lotus_structure_wikidata TEXT,
+    matched_lotus_reference_wikidata TEXT,
+    matched_lotus_reference_doi TEXT,
     PRIMARY KEY(run_id,feature_id,rank)
 );
 CREATE VIEW IF NOT EXISTS annotation_run_status AS
@@ -272,7 +279,7 @@ fn record(db: &mut Connection, file: &FileRow, library: &Reference, lotus: &Refe
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)", params![
             file.dataset_id, file.filename, actual_path.map(path_text).transpose()?, actual_hash,
             file.ms2_sha256, path_text(&library.path)?, library.hash, path_text(&lotus.path)?, lotus.hash,
-            path_text(&config.path)?, config.hash, "spectral-matcher/0.1.0", file.taxon_name,
+            path_text(&config.path)?, config.hash, MATCHER_ARTIFACT_VERSION, file.taxon_name,
             file.taxon_qid, taxon, status, error, query_count as i64, hit_count as i64
         ])?;
     let run_id = tx.last_insert_rowid();
@@ -296,14 +303,17 @@ fn record(db: &mut Connection, file: &FileRow, library: &Reference, lotus: &Refe
             let lib = artifact.library_spectra.get(hit.library_index).context("matcher library index out of range")?;
             tx.execute("INSERT INTO annotation_hits(run_id,feature_id,rank,rank_before_taxonomy,library_spectrum_id,library_name,
                 library_inchikey,library_headers_json,spectral_score,taxonomic_score,combined_score,taxonomic_support,matches,
-                ms1_deviation_ppm,matched_organism_name,matched_organism_wikidata,matched_shared_rank,matched_short_inchikey)
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)", params![
+                ms1_deviation_ppm,matched_organism_name,matched_organism_wikidata,matched_shared_rank,matched_short_inchikey,
+                matched_lotus_inchikey,matched_lotus_structure_wikidata,matched_lotus_reference_wikidata,matched_lotus_reference_doi)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)", params![
                 run_id, feature, hit.rank as i64, hit.rank_before_taxonomy.map(|n| n as i64),
                 lib.spectrum_id, lib.raw_name, lib.headers.get("INCHIKEY"), serde_json::to_string(&lib.headers)?,
                 hit.spectral_score, hit.taxonomic_score, hit.combined_score,
                 if hit.taxonomic_score > 0.0 { "supported" } else { "unsupported" }, hit.matches as i64,
                 hit.ms1_deviation_ppm, hit.matched_organism_name, hit.matched_organism_wikidata,
-                hit.matched_shared_rank, hit.matched_short_inchikey
+                hit.matched_shared_rank, hit.matched_short_inchikey, hit.matched_lotus_inchikey,
+                hit.matched_lotus_structure_wikidata, hit.matched_lotus_reference_wikidata,
+                hit.matched_lotus_reference_doi
             ])?;
         }
     }
@@ -347,7 +357,7 @@ fn search_file(file: &FileRow, input: &Path, label: &str, settings: &Settings,
     (taxon_query, outcome)
 }
 
-fn annotate(db_path: &Path, library_path: &Path, lotus_path: &Path, config_path: &Path, verbose: bool) -> Result<()> {
+fn annotate(db_path: &Path, library_path: &Path, lotus_path: &Path, config_path: &Path, verbose: bool) -> Result<usize> {
     ensure!(db_path.is_file(), "peregrino database does not exist: {}", db_path.display());
     let db_path = db_path.canonicalize()?;
     let config = reference(config_path)?;
@@ -374,6 +384,23 @@ fn annotate(db_path: &Path, library_path: &Path, lotus_path: &Path, config_path:
                     WHERE t.name=annotation_runs.taxon_name LIMIT 1);")?;
         migration.commit()?;
     }
+    let migration = db.transaction()?;
+    for column in [
+        "matched_lotus_inchikey",
+        "matched_lotus_structure_wikidata",
+        "matched_lotus_reference_wikidata",
+        "matched_lotus_reference_doi",
+    ] {
+        let exists: bool = migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('annotation_hits') WHERE name=?1)",
+            [column],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            migration.execute_batch(&format!("ALTER TABLE annotation_hits ADD COLUMN {column} TEXT;"))?;
+        }
+    }
+    migration.commit()?;
     let mut viable = 0usize;
     let mut skipped = 0usize;
     let mut hits = 0usize;
@@ -434,10 +461,10 @@ fn annotate(db_path: &Path, library_path: &Path, lotus_path: &Path, config_path:
                 "SELECT status,query_count,hit_count FROM annotation_runs
                  WHERE dataset_id=?1 AND filename=?2 AND ms2_sha256=?3 AND registered_ms2_sha256=?3
                    AND library_sha256=?4 AND lotus_csv_sha256=?5 AND config_sha256=?6
-                   AND taxon_name=?7 AND taxon_qid=?8 AND matcher_version='spectral-matcher/0.1.0'
+                   AND taxon_name=?7 AND taxon_qid=?8 AND matcher_version=?9
                  ORDER BY id DESC LIMIT 1",
                 params![file.dataset_id, file.filename, actual_hash.as_deref(), library.hash,
-                    lotus.hash, config.hash, file.taxon_name, file.taxon_qid],
+                    lotus.hash, config.hash, file.taxon_name, file.taxon_qid, MATCHER_ARTIFACT_VERSION],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             ).optional()?;
             if let Some((status, queries, count)) = last
@@ -479,18 +506,24 @@ fn annotate(db_path: &Path, library_path: &Path, lotus_path: &Path, config_path:
     progress.finish_and_clear();
     println!("files={} viable={viable} skipped={skipped} reused={reused} hit_files={hits} no_hit_files={no_hits} total_hits={total_hits} errors={errors}", files.len());
     ensure!(viable > 0, "zero viable files: register at least one positive-mode biological picoto MS2 MGF");
-    ensure!(errors == 0, "{errors} file(s) failed; inspect annotation_runs.error");
-    Ok(())
+    Ok(errors)
 }
 
 fn main() {
-    if let Err(error) = execute() {
-        eprintln!("hocofaisan: {error:#}");
-        std::process::exit(1);
+    match execute() {
+        Ok(0) => {}
+        Ok(errors) => {
+            eprintln!("hocofaisan: {errors} file(s) failed; inspect annotation_runs.error");
+            std::process::exit(2); // Completed traversal; per-file errors are persisted for retry.
+        }
+        Err(error) => {
+            eprintln!("hocofaisan: {error:#}");
+            std::process::exit(1);
+        }
     }
 }
 
-fn execute() -> Result<()> {
+fn execute() -> Result<usize> {
     let mut args = std::env::args().skip(1);
     ensure!(args.next().as_deref() == Some("annotate"), "usage: hocofaisan annotate --db PATH --library PATH --lotus-csv PATH --config PATH [--verbose]");
     let mut db = None;

@@ -4,8 +4,8 @@ use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 
 const CONFIG: &str = "library_polarity = 'positive'\n[parse]\nquery_identifier = 'FEATURE_ID'\nlibrary_identifier = 'INCHIKEY'\nmin_peaks = 2\nmax_peaks = 100\nmissing_precursor_mz = 'reject'\n[search]\nmetric = 'HungarianCosine'\nprecursor_mz_tolerance = 0.02\nfragment_mz_tolerance = 0.02\nmz_power = 0.0\nintensity_power = 1.0\ntop_n_peaks = 10\nmin_matched_peaks = 2\nmin_similarity_threshold = 0.1\ntop_n = 3\n";
-const LOTUS: &str = "structure_inchikey,organism_wikidata,organism_name,organism_taxonomy_01domain,organism_taxonomy_02kingdom,organism_taxonomy_03phylum,organism_taxonomy_04class,organism_taxonomy_05order,organism_taxonomy_06family,organism_taxonomy_07tribe,organism_taxonomy_08genus,organism_taxonomy_09species,organism_taxonomy_10varietas\nAAAAAAAAAAAAAA-111,http://www.wikidata.org/entity/Q1,Datura stramonium,Eukaryota,Archaeplastida,Streptophyta,Magnoliopsida,Solanales,Solanaceae,NA,Datura,Datura stramonium,NA\nBBBBBBBBBBBBBB-222,http://www.wikidata.org/entity/Q2,Panax ginseng,Bacteria,NA,NA,NA,NA,NA,NA,NA,NA,NA\n";
-const LIBRARY: &str = "BEGIN IONS\nNAME=Panax\nINCHIKEY=BBBBBBBBBBBBBB-222\nPEPMASS=100\nCHARGE=1+\n10 100\n20 80\nEND IONS\nBEGIN IONS\nNAME=Datura\nINCHIKEY=AAAAAAAAAAAAAA-111\nPEPMASS=100\nCHARGE=1+\n10 100\n20 80\nEND IONS\n";
+const LOTUS: &str = "structure_inchikey,organism_wikidata,organism_name,organism_taxonomy_01domain,organism_taxonomy_02kingdom,organism_taxonomy_03phylum,organism_taxonomy_04class,organism_taxonomy_05order,organism_taxonomy_06family,organism_taxonomy_07tribe,organism_taxonomy_08genus,organism_taxonomy_09species,organism_taxonomy_10varietas,structure_wikidata,reference_wikidata,reference_doi\nUZLXIIADBIXQHY-JNUSPZCGSA-N,http://www.wikidata.org/entity/Q1,Datura stramonium,Eukaryota,Archaeplastida,Streptophyta,Magnoliopsida,Solanales,Solanaceae,NA,Datura,Datura stramonium,NA,http://www.wikidata.org/entity/Q105282296,http://www.wikidata.org/entity/Q105282295,10.1007/BF00565881\nBBBBBBBBBBBBBB-222,http://www.wikidata.org/entity/Q2,Panax ginseng,Bacteria,NA,NA,NA,NA,NA,NA,NA,NA,NA,,,\n";
+const LIBRARY: &str = "BEGIN IONS\nNAME=Panax\nINCHIKEY=BBBBBBBBBBBBBB-222\nPEPMASS=100\nCHARGE=1+\n10 100\n20 80\nEND IONS\nBEGIN IONS\nNAME=Datura\nINCHIKEY=UZLXIIADBIXQHY-UHFFFAOYSA-N\nPEPMASS=100\nCHARGE=1+\n10 100\n20 80\nEND IONS\n";
 const QUERY: &str = "BEGIN IONS\nFEATURE_ID=1\nTITLE=query\nPEPMASS=100\nCHARGE=1+\n10 100\n20 80\nEND IONS\n";
 
 struct Fixture {
@@ -80,6 +80,78 @@ fn taxonomy_reranks_all_hits_and_archives_stale_runs() {
     assert_eq!(stale, 1);
     assert!(f.run().status.success());
     assert_eq!(db.query_row("SELECT COUNT(*) FROM annotation_runs WHERE filename='raw.mzML'", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+}
+
+#[test]
+fn selected_lotus_biosource_and_citation_are_distinct_from_library_candidate() {
+    let f = Fixture::new();
+    f.register("raw.mzML", QUERY);
+    let output = f.run();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let db = f.connection();
+    let evidence: (String, String, String, String, String) = db.query_row(
+        "SELECT library_inchikey,matched_lotus_inchikey,matched_lotus_structure_wikidata,
+            matched_lotus_reference_wikidata,matched_lotus_reference_doi
+         FROM annotation_hits WHERE library_name='Datura'",
+        [],
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
+    ).unwrap();
+    assert_eq!(evidence, (
+        "UZLXIIADBIXQHY-UHFFFAOYSA-N".into(),
+        "UZLXIIADBIXQHY-JNUSPZCGSA-N".into(),
+        "http://www.wikidata.org/entity/Q105282296".into(),
+        "http://www.wikidata.org/entity/Q105282295".into(),
+        "10.1007/BF00565881".into(),
+    ));
+    let unsupported: (Option<String>, Option<String>, Option<String>, Option<String>) = db.query_row(
+        "SELECT matched_lotus_inchikey,matched_lotus_structure_wikidata,
+            matched_lotus_reference_wikidata,matched_lotus_reference_doi
+         FROM annotation_hits WHERE library_name='Panax'",
+        [],
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+    ).unwrap();
+    assert_eq!(unsupported, (Some("BBBBBBBBBBBBBB-222".into()), None, None, None));
+}
+
+#[test]
+fn legacy_annotation_hits_are_migrated_without_invented_evidence_or_cache_reuse() {
+    let f = Fixture::new();
+    f.register("raw.mzML", QUERY);
+    assert!(f.run().status.success());
+    let db = f.connection();
+    db.execute_batch("ALTER TABLE annotation_hits DROP COLUMN matched_lotus_inchikey;
+        ALTER TABLE annotation_hits DROP COLUMN matched_lotus_structure_wikidata;
+        ALTER TABLE annotation_hits DROP COLUMN matched_lotus_reference_wikidata;
+        ALTER TABLE annotation_hits DROP COLUMN matched_lotus_reference_doi;
+        UPDATE annotation_runs SET matcher_version='spectral-matcher/0.1.0';").unwrap();
+
+    let output = f.run();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("reused=0"));
+    assert_eq!(db.query_row("SELECT count(*) FROM annotation_runs", [], |row| row.get::<_, i64>(0)).unwrap(), 2);
+    let evidence: Vec<(i64, Option<String>, Option<String>, Option<String>, Option<String>)> = db.prepare(
+        "SELECT run_id,matched_lotus_inchikey,matched_lotus_structure_wikidata,
+            matched_lotus_reference_wikidata,matched_lotus_reference_doi
+         FROM annotation_hits WHERE library_name='Datura' ORDER BY run_id",
+    ).unwrap().query_map([], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)))
+        .unwrap().map(Result::unwrap).collect();
+    assert_eq!(evidence.len(), 2);
+    assert_eq!(evidence[0].1, None);
+    assert_eq!(evidence[0].2, None);
+    assert_eq!(evidence[0].3, None);
+    assert_eq!(evidence[0].4, None);
+    assert_eq!(db.query_row(
+        "SELECT count(*) FROM annotation_hits WHERE run_id=?1 AND
+            (matched_lotus_inchikey IS NOT NULL OR matched_lotus_structure_wikidata IS NOT NULL
+             OR matched_lotus_reference_wikidata IS NOT NULL OR matched_lotus_reference_doi IS NOT NULL)",
+        [evidence[0].0],
+        |row| row.get::<_, i64>(0),
+    ).unwrap(), 0);
+    assert_eq!(evidence[1].1.as_deref(), Some("UZLXIIADBIXQHY-JNUSPZCGSA-N"));
+    assert_eq!(evidence[1].2.as_deref(), Some("http://www.wikidata.org/entity/Q105282296"));
+    assert_eq!(evidence[1].3.as_deref(), Some("http://www.wikidata.org/entity/Q105282295"));
+    assert_eq!(evidence[1].4.as_deref(), Some("10.1007/BF00565881"));
+    assert_eq!(db.query_row("SELECT id FROM annotation_current_runs", [], |row| row.get::<_, i64>(0)).unwrap(), evidence[1].0);
 }
 
 #[test]
@@ -171,16 +243,19 @@ fn requires_registered_viable_files_and_resolved_lotus_taxon() {
     let f = Fixture::new();
     let output = f.run();
     assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(1), "zero viable files is a fatal setup error");
     assert!(String::from_utf8_lossy(&output.stderr).contains("zero viable"));
     f.register("raw.mzML", QUERY);
     f.connection().execute("UPDATE taxon_resolutions SET qid=NULL,error='unresolved'", []).unwrap();
     let output = f.run();
     assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(2), "recorded file errors are retryable");
     assert!(String::from_utf8_lossy(&output.stderr).contains("unresolved"));
     f.connection().execute("UPDATE taxon_resolutions SET qid='Q999',error=NULL", []).unwrap();
     f.connection().execute("UPDATE taxa SET name='Missing taxon'", []).unwrap();
     let output = f.run();
     assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(2), "missing LOTUS coverage is recorded per file");
     assert!(String::from_utf8_lossy(&output.stderr).contains("LOTUS"));
 }
 
