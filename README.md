@@ -2,7 +2,7 @@
 
 Hocofaisan compares extracted MS2 spectra with a reference library and ranks possible chemical matches. A **candidate hit is not confirmation** that a chemical is present in a sample; its score and taxonomic support help researchers decide what to investigate.
 
-The flock turns mass-spectrometry samples and measurements into traceable evidence for possible chemical matches; it can also export a knowledge graph. Hocofaisan contributes ranked candidates and the evidence behind them. Start with the [flock overview](https://github.com/oolonek/flock-roadmap/blob/main/README.md) to see how the tools fit together.
+The flock turns mass-spectrometry samples and measurements into traceable evidence for possible chemical matches; it can also export a knowledge graph. Hocofaisan contributes ranked candidates and the evidence behind them. Start with the [flock overview](https://github.com/oolonek/isla-gabriola-flock/blob/main/README.md) to see how the tools fit together.
 
 The name refers to the great curassow (*[Crax rubra](https://www.catalogueoflife.org/data/taxon/6BC9P)*; [Wikidata](https://www.wikidata.org/wiki/Q572638)), a bird found in Central and South America.
 
