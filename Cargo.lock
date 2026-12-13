@@ -1297,6 +1297,7 @@ dependencies = [
 name = "spectral-matcher"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "csv",
  "indicatif 0.17.11",
  "js-sys",
